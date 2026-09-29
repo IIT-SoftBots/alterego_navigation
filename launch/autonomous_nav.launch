@@ -42,6 +42,10 @@
     
     <group ns="$(env ROBOT_NAME)"> 
 
+        <!-- USB PORT (same convention used by imu.launch, wheels.launch, docking.launch, body_activation.launch, face_expressions.launch) -->
+        <arg name="yamlRobotCONFIG" default="$(find alterego_robot)/config/robot_configuration.yaml"/>
+        <rosparam command="load" file="$(arg yamlRobotCONFIG)"/>
+
         <group if="$(arg realsense)">
 
             <!-- Realsense node -->
@@ -76,8 +80,8 @@
         </node>
 
         <!--- Run lidar node -->
-        <node name="lidar"          pkg="rplidar_ros"  type="rplidarNode" output="screen" unless="$(arg use_sim_time)"> <!-- This file will be loaded only on the real robot because in simulation the lidar is a plugin-->
-            <param name="serial_baudrate"     type="int"    value="115200"/>
+        <node name="lidar"          pkg="rplidar_ros"  type="rplidarNode" output="screen" unless="$(arg use_sim_time)"> <!-- This file will be loaded only on the real robot because in simulation the lidar is a plugin--> <!-- serial_port comes from robot_configuration.yaml (loaded above), kept correct by usb_ports_detector.py on every power-on -->
+            <param name="serial_baudrate"     type="int"    value="256000"/> <!-- A2M12 requires 256000, not 115200 -->
             <param name="frame_id"            type="string" value="scan"/>
             <param name="inverted"            type="bool"   value="false"/>
             <param name="angle_compensate"    type="bool"   value="true"/>
