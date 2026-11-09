@@ -1,64 +1,101 @@
 #!/usr/bin/env python3
+"""Navigazione verso target_location (nav2points) — non bloccante.
 
-# license removed for brevity
+Il callback ROS non deve restare dentro move_base: altrimenti go_home/DockStation
+resta in coda e il robot non torna al dock.
+"""
 
-import rospy
-import os
-from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
-from std_srvs.srv import Empty
-import actionlib
-from actionlib_msgs.msg import *
-from std_msgs.msg import String  # Importa il tipo di messaggio String
-from std_msgs.msg import Bool  # Importa il tipo di messaggio String
-from geometry_msgs.msg import PoseWithCovarianceStamped
-from tf.transformations import euler_from_quaternion
+from __future__ import annotations
+
+import json
 import math
+import os
+import threading
+from pathlib import Path as FsPath
+
+import actionlib
+import rospy
+from actionlib_msgs.msg import GoalStatus
+from geometry_msgs.msg import Point, Pose, PoseWithCovarianceStamped, Quaternion
+from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import Path
-import subprocess
-from geometry_msgs.msg import Pose, Point, Quaternion
+from std_msgs.msg import Bool, Empty as EmptyMsg, String
+from std_srvs.srv import Empty
 
-class GoForwardAvoid():
+
+class GoForwardAvoid:
     def __init__(self):
-        # Get robot name from environment variable
-        self.robot_name = os.getenv('ROBOT_NAME', 'robot_alterego3')
-        rospy.init_node('navigation', anonymous=False)
+        self.robot_name = os.getenv("ROBOT_NAME", "robot_alterego3")
+        rospy.init_node("navigation", anonymous=False)
 
-        # Inizializzazione e setup
         self.path_length = None
-        self.global_plan_length = None  # Add this to track global plan length
-        self.goal_reached_published = False  # Variabile di stato per tenere traccia se il messaggio è già stato pubblicato
-        self.is_on_mostra1 = False  # Track if robot has ever visited Mostra1
+        self.global_plan_length = None
+        self.is_on_mostra1 = False
+        self.publish_true_count = 20
 
-        # what to do if shut down (e.g. ctrl + C or failure)
+        self._point_list = rospy.get_param("navigation/Locations")
+        self._lock = threading.Lock()
+        self._pending_target = None  # type: str | None
+        self._active_target = None  # type: str | None
+        self._cancel = threading.Event()
+        self._worker_busy = False
+
         rospy.on_shutdown(self.shutdown)
 
-        self._point_list = rospy.get_param('navigation/Locations')
-        self._sleep_timer = rospy.Rate(1.0)
-        
-        # Aggiungi un subscriber al topic 'target_location'
-        rospy.Subscriber('target_location', String, self.target_location_callback)
-        rospy.Subscriber("move_base/TebLocalPlannerROS/local_plan", Path, self.path_callback)
-        
-        # Add subscription to global plan topic
-        global_plan_topic = f"/{self.robot_name}/move_base/TebLocalPlannerROS/global_plan"
-        rospy.Subscriber(global_plan_topic, Path, self.global_plan_callback)
-        self.initial_pose_pub = rospy.Publisher('/initialpose', PoseWithCovarianceStamped, queue_size=10)
+        rospy.Subscriber("target_location", String, self.target_location_callback)
+        rospy.Subscriber("tour/cancel_nav", EmptyMsg, self._on_cancel_nav)
+        rospy.Subscriber("tour/pause", EmptyMsg, self._on_cancel_nav)
+        rospy.Subscriber(
+            "move_base/TebLocalPlannerROS/local_plan", Path, self.path_callback
+        )
+        rospy.Subscriber(
+            f"/{self.robot_name}/move_base/TebLocalPlannerROS/global_plan",
+            Path,
+            self.global_plan_callback,
+        )
+        self.initial_pose_pub = rospy.Publisher(
+            "/initialpose", PoseWithCovarianceStamped, queue_size=10
+        )
+        self.goal_reached_pub = rospy.Publisher("goal_reached", Bool, queue_size=10)
 
-        self.rate = rospy.Rate(1)  # 1 Hz
-        
-        self.goal_reached_pub = rospy.Publisher('goal_reached', Bool, queue_size=10)
-        # Inizializza la variabile target
-        self.target = None
-        self.first_encounter = True
-        
-        # Numero di volte da pubblicare True quando il goal è raggiunto
-        self.publish_true_count = 50
+        self.move_base = actionlib.SimpleActionClient("move_base", MoveBaseAction)
+        rospy.loginfo("wait for the action server to come up")
+        if not self.move_base.wait_for_server(rospy.Duration(30)):
+            rospy.logerr("move_base action server not available")
+        else:
+            rospy.loginfo("move_base ready")
 
-    # Add a callback for global plan
+        adriano = FsPath(os.environ.get("ADRIANO_ROOT", "/adriano"))
+        self._odom_path = adriano / ".orbstack" / "odom.json"
+        self._goal_xy_tol = float(rospy.get_param("~goal_xy_tolerance", 0.6))
+
+        # Worker: processa target in coda senza bloccare i callback ROS
+        self._timer = rospy.Timer(rospy.Duration(0.2), self._on_timer)
+        rospy.loginfo(
+            "[nav2points] ready (non-blocking) — go_home/DockStation preempt OK"
+        )
+
+    def _robot_xy(self):
+        try:
+            d = json.loads(self._odom_path.read_text())
+            return float(d["x"]), float(d["y"])
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    def _near_target(self, target, tol=None):
+        tol = self._goal_xy_tol if tol is None else tol
+        data = self._lookup(target)
+        xy = self._robot_xy()
+        if not data or not xy:
+            return False, None
+        tx = float(data["position"]["x"])
+        ty = float(data["position"]["y"])
+        dist = math.hypot(xy[0] - tx, xy[1] - ty)
+        return dist <= tol, dist
+
     def global_plan_callback(self, msg):
         self.global_plan_length = self.calculate_path_length(msg)
-        rospy.logdebug(f"Global plan length: {self.global_plan_length}")
-    
+
     def path_callback(self, msg):
         self.path_length = self.calculate_path_length(msg)
 
@@ -69,183 +106,256 @@ class GoForwardAvoid():
             pose2 = path.poses[i + 1].pose
             dx = pose1.position.x - pose2.position.x
             dy = pose1.position.y - pose2.position.y
-            length += math.sqrt(dx**2 + dy**2)
+            length += math.sqrt(dx * dx + dy * dy)
         return length
 
-    def publish_initial_pose_from_location(self, location_name):
-        mostra_data = None
-        for location in self._point_list:
-            if location_name in location:
-                mostra_data = location[location_name]
-                break
-                
-        if mostra_data is None:
-            rospy.logerr(f"{location_name} not found in point list")
-            return False
-            
-        position = mostra_data['position']
-        orientation = mostra_data['orientation']
-        
-        # Create PoseWithCovarianceStamped message
-        pose_msg = PoseWithCovarianceStamped()
-        pose_msg.header.stamp = rospy.Time.now()
-        pose_msg.header.frame_id = "map"
-        
-        # Set position and orientation
-        pose_msg.pose.pose = Pose(
-            position=Point(position['x'], position['y'], position['z']),
-            orientation=Quaternion(orientation['x'], orientation['y'], orientation['z'], orientation['w'])
-        )
-        
-        # Define covariance matrix
-        pose_msg.pose.covariance = [
-            0.1, 0, 0, 0, 0, 0,
-            0, 0.1, 0, 0, 0, 0,
-            0, 0, 0.1, 0, 0, 0,
-            0, 0, 0, 0.1, 0, 0,
-            0, 0, 0, 0, 0.1, 0,
-            0, 0, 0, 0, 0, 0.1
-        ]
-        
-        # Publish the message
-        self.initial_pose_pub.publish(pose_msg)
-        rospy.loginfo(f"Published initial pose from {location_name}")
-        
-        # Give time for the pose to be processed
-        rospy.sleep(1.0)
-        return True
+    def _on_cancel_nav(self, _msg=None):
+        """Pausa tour / cancel esplicito: ferma move_base e svuota coda target."""
+        rospy.logwarn("[nav2points] cancel_nav — stop goals (tour in pausa)")
+        with self._lock:
+            self._pending_target = None
+            self._active_target = None
+        self._cancel.set()
+        try:
+            self.move_base.cancel_all_goals()
+        except Exception as exc:  # noqa: BLE001
+            rospy.logwarn_throttle(5.0, "cancel goals: %s", exc)
 
     def target_location_callback(self, msg):
-        # Imposta la variabile target con il messaggio ricevuto
-        self.target = msg.data
-        self.goal_reached_published = False  # 
-        self.path_length = None
+        """Solo accoda il target e preempta il goal corrente — non naviga qui."""
+        name = (msg.data or "").strip()
+        if not name:
+            return
+        rospy.loginfo("Target location updated to: %s", name)
+        with self._lock:
+            same = self._active_target == name and self._pending_target is None
+            self._pending_target = name
+        if same:
+            # già in viaggio lì: non preemptare
+            return
+        # Preempt così il worker lascia Mostra* e prende DockStation
+        self._cancel.set()
+        try:
+            self.move_base.cancel_all_goals()
+        except Exception as exc:  # noqa: BLE001
+            rospy.logwarn_throttle(5.0, "cancel goals: %s", exc)
 
-        rospy.loginfo(f"Target location updated to: {self.target}")
-
-        # Check if target is DockStation and if we've visited Mostra1
-        if self.target == "DockStation":
-            if self.is_on_mostra1:
-                rospy.loginfo("Target is DockStation and robot has visited Mostra1. Setting initial pose from Mostra1...")
-                if not self.publish_initial_pose_from_location("Mostra1"):
-                    rospy.logwarn("Failed to set initial pose from Mostra1, continuing with navigation anyway")
-
-        # tell the action client that we want to spin a thread by default
-        self.move_base = actionlib.SimpleActionClient("move_base", MoveBaseAction)
-        rospy.loginfo("wait for the action server to come up")
-        # allow up to 5 seconds for the action server to come up
-        self.move_base.wait_for_server(rospy.Duration(5))
-        
-        # Create a new goal with the MoveBaseGoal constructor
-        goal = MoveBaseGoal()
+    def _lookup(self, name):
         for location in self._point_list:
-            print(location)
-            if self.target in location:
-                data = location[self.target]  # Usa self.target per accedere al punto corretto
-                position = data['position']
-                orientation = data['orientation']
-                print(f"Target Position: {position}")
-                print(f"Target Orientation: {orientation}")
-                
-                # Setup the goal
-                goal.target_pose.header.frame_id = 'map'
-                goal.target_pose.header.stamp = rospy.Time.now()
-                goal.target_pose.pose.position.x = position['x']
-                goal.target_pose.pose.position.y = position['y']
-                goal.target_pose.pose.position.z = position['z']
-                goal.target_pose.pose.orientation.x = orientation['x']
-                goal.target_pose.pose.orientation.y = orientation['y']
-                goal.target_pose.pose.orientation.z = orientation['z']
-                goal.target_pose.pose.orientation.w = orientation['w']
+            if name in location:
+                return location[name]
+        return None
 
-                # Try sending goal until succeeded
-                max_retries = 5  # Maximum number of retries
-                retry_count = 0
-                
-                while retry_count < max_retries and not rospy.is_shutdown():
-                    # Clear costmaps before sending the goal
-                    rospy.wait_for_service(f"/{self.robot_name}/move_base/clear_costmaps")
-                    try:
-                        clear_costmaps = rospy.ServiceProxy(f"/{self.robot_name}/move_base/clear_costmaps", Empty)
-                        clear_costmaps()
-                        rospy.loginfo("Costmaps cleared successfully.")
-                    except rospy.ServiceException as e:
-                        rospy.logerr(f"Service call failed: {e}")
+    def _on_timer(self, _event):
+        if self._worker_busy:
+            return
+        with self._lock:
+            target = self._pending_target
+            self._pending_target = None
+        if not target:
+            return
+        self._worker_busy = True
+        try:
+            self._navigate(target)
+        finally:
+            self._worker_busy = False
 
-                    # Start moving
-                    self.move_base.send_goal(goal)
-                    last_clear_time = rospy.Time.now()
-                    
-                    # Monitor progress
-                    while not rospy.is_shutdown():
-                        state = self.move_base.get_state()
-                        if state in [GoalStatus.SUCCEEDED, GoalStatus.ABORTED, GoalStatus.REJECTED]:
-                            break
-                            
-                        # Clear costmaps every 5 seconds while moving
-                        current_time = rospy.Time.now()
-                        if (current_time - last_clear_time).to_sec() >= 5.0:
-                            try:
-                                clear_costmaps = rospy.ServiceProxy(f"/{self.robot_name}/move_base/clear_costmaps", Empty)
-                                clear_costmaps()
-                                rospy.loginfo("Costmaps cleared during navigation.")
-                                last_clear_time = current_time
-                            except rospy.ServiceException as e:
-                                rospy.logerr(f"Service call failed during navigation: {e}")
-                        
-                        self.goal_reached_pub.publish(False)
-                        self.rate.sleep()
-                    
-                    # Handle the result
-                    if state == GoalStatus.SUCCEEDED:
-                        # Goal was successful, verify with global plan
-                        if self.global_plan_length is not None and self.global_plan_length < 1.0:
-                            rospy.loginfo(f"Goal confirmed with global plan check. Remaining plan: {self.global_plan_length}m")
-                            rospy.loginfo("Goal reached successfully. Publishing True message...")
-                            
-                            # Update Mostra1 visited flag if this target was Mostra1
-                            if self.target == "Mostra1":
-                                self.is_on_mostra1 = True
-                                rospy.loginfo("Recorded successful visit to Mostra1")
-                            elif self.target == "DockStation":
-                                self.is_on_mostra1 = False
-                                rospy.loginfo("Recorded successful visit to DockStation")
-                                
-                            # Publish success
-                            publish_rate = rospy.Rate(10)
-                            for _ in range(self.publish_true_count):
-                                if rospy.is_shutdown():
-                                    break
-                                self.goal_reached_pub.publish(True)
-                                publish_rate.sleep()
-                            # Break out of retry loop
-                            break
-                        else:
-                            # False positive
-                            rospy.logwarn(f"Possible false positive! Remaining global plan: {self.global_plan_length}m")
-                            rospy.loginfo("Goal verification failed. Retrying...")
-                            retry_count += 1
-                    else:
-                        # Goal was aborted or rejected, retry
-                        status_text = "ABORTED" if state == GoalStatus.ABORTED else "REJECTED"
-                        rospy.logwarn(f"Goal {status_text}. Retrying... (Attempt {retry_count+1}/{max_retries})")
-                        retry_count += 1
-                        # Wait a bit before retrying
-                        rospy.sleep(1.0)
-                
-                # Check if we exhausted all retries
-                if retry_count >= max_retries:
-                    rospy.logerr(f"Failed to reach goal after {max_retries} attempts.")
+    def _navigate(self, target):
+        data = self._lookup(target)
+        if data is None:
+            rospy.logerr("Unknown target_location: %s", target)
+            return
+
+        # NON pubblicare /initialpose verso Mostra1: in MuJoCo odom=pose reale,
+        # teletrasportare la stima rompe il ritorno al dock.
+        self._active_target = target
+        # cancel era settato dal callback che ha accodato QUESTO target → reset
+        self._cancel.clear()
+        self.goal_reached_pub.publish(False)
+
+        position = data["position"]
+        orientation = data["orientation"]
+        goal = MoveBaseGoal()
+        goal.target_pose.header.frame_id = "map"
+        goal.target_pose.header.stamp = rospy.Time.now()
+        goal.target_pose.pose.position.x = position["x"]
+        goal.target_pose.pose.position.y = position["y"]
+        goal.target_pose.pose.position.z = position["z"]
+        goal.target_pose.pose.orientation.x = orientation["x"]
+        goal.target_pose.pose.orientation.y = orientation["y"]
+        goal.target_pose.pose.orientation.z = orientation["z"]
+        goal.target_pose.pose.orientation.w = orientation["w"]
+
+        rospy.loginfo(
+            "Navigating to %s (%.2f, %.2f)",
+            target,
+            position["x"],
+            position["y"],
+        )
+
+        max_retries = 25
+        for attempt in range(max_retries):
+            with self._lock:
+                newer = self._pending_target
+            if rospy.is_shutdown():
+                return
+            if newer is not None and newer != target:
+                rospy.loginfo(
+                    "Preempted navigation to %s → pending %s", target, newer
+                )
+                return
+            if self._cancel.is_set() and newer is not None and newer != target:
+                rospy.loginfo(
+                    "Preempted navigation to %s (new target pending)", target
+                )
+                return
+
+            try:
+                rospy.wait_for_service(
+                    f"/{self.robot_name}/move_base/clear_costmaps", timeout=2.0
+                )
+                rospy.ServiceProxy(
+                    f"/{self.robot_name}/move_base/clear_costmaps", Empty
+                )()
+            except (rospy.ServiceException, rospy.ROSException) as e:
+                rospy.logwarn("clear_costmaps: %s", e)
+
+            goal.target_pose.header.stamp = rospy.Time.now()
+            self.move_base.send_goal(goal)
+
+            # Aspetta PENDING/ACTIVE: altrimenti get_state() resta SUCCEEDED
+            # del goal precedente → "Dock raggiunto" immediato senza muoversi.
+            rate = rospy.Rate(10)
+            armed = False
+            active_since = None
+            arm_t0 = rospy.Time.now()
+            while not rospy.is_shutdown():
+                state = self.move_base.get_state()
+                if state in (GoalStatus.PENDING, GoalStatus.ACTIVE):
+                    armed = True
+                    active_since = rospy.Time.now()
+                    break
+                if state in (
+                    GoalStatus.ABORTED,
+                    GoalStatus.REJECTED,
+                    GoalStatus.PREEMPTED,
+                    GoalStatus.LOST,
+                ):
+                    break
+                if (rospy.Time.now() - arm_t0).to_sec() > 3.0:
+                    rospy.logwarn(
+                        "move_base non è passato ad ACTIVE (state=%s) — riprovo",
+                        state,
+                    )
+                    break
+                rate.sleep()
+
+            min_active_sec = 1.2
+            while armed and not rospy.is_shutdown():
+                with self._lock:
+                    newer = self._pending_target
+                if newer is not None and newer != target:
+                    self.move_base.cancel_goal()
+                    rospy.loginfo("Goal to %s canceled — switching target", target)
+                    return
+                if self._cancel.is_set() and newer is not None and newer != target:
+                    self.move_base.cancel_goal()
+                    return
+                state = self.move_base.get_state()
+                # SUCCEEDED immediato (TF fantasma al dock) → aspetta e verifica pose
+                if state == GoalStatus.SUCCEEDED:
+                    active_for = (
+                        (rospy.Time.now() - active_since).to_sec()
+                        if active_since is not None
+                        else 0.0
+                    )
+                    near_now, _ = self._near_target(target)
+                    if near_now or active_for >= min_active_sec:
+                        break
+                    rospy.logwarn_throttle(
+                        2.0,
+                        "SUCCEEDED troppo presto per %s (active=%.2fs) — attendo",
+                        target,
+                        active_for,
+                    )
                     self.goal_reached_pub.publish(False)
-                    
+                    rate.sleep()
+                    continue
+                if state in (
+                    GoalStatus.ABORTED,
+                    GoalStatus.REJECTED,
+                    GoalStatus.PREEMPTED,
+                    GoalStatus.LOST,
+                ):
+                    break
+                self.goal_reached_pub.publish(False)
+                rate.sleep()
+
+            state = self.move_base.get_state()
+            near, dist = self._near_target(target)
+
+            def _publish_reached():
+                if target == "Mostra1":
+                    self.is_on_mostra1 = True
+                elif target == "DockStation":
+                    self.is_on_mostra1 = False
+                pub_rate = rospy.Rate(10)
+                for _ in range(self.publish_true_count):
+                    if rospy.is_shutdown() or self._cancel.is_set():
+                        break
+                    self.goal_reached_pub.publish(True)
+                    pub_rate.sleep()
+
+            # Vicino al target: ok anche se move_base ha abortito (oscillazione vicino al goal)
+            if near:
+                rospy.loginfo(
+                    "Goal reached (pose): %s dist=%.2fm state=%s",
+                    target,
+                    dist if dist is not None else -1.0,
+                    state,
+                )
+                _publish_reached()
+                return
+
+            if state == GoalStatus.SUCCEEDED and armed:
+                rospy.logwarn(
+                    "move_base SUCCEEDED per %s ma robot a %.2fm — ignoro (falso positivo)",
+                    target,
+                    dist if dist is not None else -1.0,
+                )
+                state = GoalStatus.ABORTED
+
+            if state == GoalStatus.PREEMPTED or self._cancel.is_set():
+                rospy.loginfo("Goal to %s preempted", target)
+                return
+
+            status = "ABORTED" if state == GoalStatus.ABORTED else "REJECTED"
+            rospy.logwarn(
+                "Goal %s (%s, dist=%.2fm). Retry %d/%d",
+                status,
+                target,
+                dist if dist is not None else -1.0,
+                attempt + 1,
+                max_retries,
+            )
+            # Falso SUCCEEDED: pausa più lunga così il bridge può allineare TF↔file
+            rospy.sleep(2.0 if not near else 1.0)
+
+        rospy.logerr("Failed to reach %s after %d attempts", target, max_retries)
+        self.goal_reached_pub.publish(False)
+
     def shutdown(self):
         rospy.loginfo("Stop")
+        self._cancel.set()
+        try:
+            self.move_base.cancel_all_goals()
+        except Exception:
+            pass
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     try:
-        point_mb = GoForwardAvoid()
+        GoForwardAvoid()
         rospy.spin()
-
     except rospy.ROSInterruptException:
         rospy.loginfo("Exception thrown")
