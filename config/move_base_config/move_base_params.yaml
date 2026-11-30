@@ -4,7 +4,7 @@ recovery_behaviors:
   - name: 'rotate_recovery'
     type: 'rotate_recovery/RotateRecovery'
 
-clear_costmap_recovery:
+clear_costmap:  # 2026-11-30: was "clear_costmap_recovery", which is not the behaviour name above, so it was never read
   reset_distance: 3.0  # Distanza di reset per la mappa di costo
 
 rotate_recovery:

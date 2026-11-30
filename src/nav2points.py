@@ -28,6 +28,18 @@ class GoForwardAvoid():
         self.global_plan_length = None  # Add this to track global plan length
         self.goal_reached_published = False  # Variabile di stato per tenere traccia se il messaggio è già stato pubblicato
         self.is_on_mostra1 = False  # Track if robot has ever visited Mostra1
+        self.current_pose = None  # (x, y) from amcl_pose, used before re-localising on Mostra1
+
+        # 2026-11-30 parameters (private, ~name). Defaults = new behaviour; old behaviour:
+        #   _relocalize_max_dist:=-1 _clear_costmaps_before_goal:=true _clear_costmaps_period:=5.0
+        # Re-localise on Mostra1 before going home only if AMCL puts the robot within this distance of Mostra1
+        # (after a tour the robot may be far from Mostra1: forcing that pose de-localised it). <0 = always (old).
+        self.relocalize_max_dist = float(rospy.get_param('~relocalize_max_dist', 2.0))
+        # Obstacles: the laser already clears people that walked away (raytracing) and move_base clears the
+        # costmaps by itself when it is stuck (recovery behaviours). Clearing every few seconds also erased
+        # the people the laser was seeing. 0 = never during a drive.
+        self.clear_costmaps_period = float(rospy.get_param('~clear_costmaps_period', 0.0))
+        self.clear_costmaps_before_goal = bool(rospy.get_param('~clear_costmaps_before_goal', False))
 
         # what to do if shut down (e.g. ctrl + C or failure)
         rospy.on_shutdown(self.shutdown)
@@ -43,6 +55,7 @@ class GoForwardAvoid():
         global_plan_topic = f"/{self.robot_name}/move_base/TebLocalPlannerROS/global_plan"
         rospy.Subscriber(global_plan_topic, Path, self.global_plan_callback)
         self.initial_pose_pub = rospy.Publisher('/initialpose', PoseWithCovarianceStamped, queue_size=10)
+        rospy.Subscriber('amcl_pose', PoseWithCovarianceStamped, self.amcl_pose_callback)
 
         self.rate = rospy.Rate(1)  # 1 Hz
         
@@ -53,6 +66,24 @@ class GoForwardAvoid():
         
         # Numero di volte da pubblicare True quando il goal è raggiunto
         self.publish_true_count = 50
+
+    def amcl_pose_callback(self, msg):
+        self.current_pose = (msg.pose.pose.position.x, msg.pose.pose.position.y)
+
+    def location_xy(self, location_name):
+        for location in self._point_list:
+            if location_name in location:
+                position = location[location_name]['position']
+                return (position['x'], position['y'])
+        return None
+
+    def clear_costmaps(self, why):
+        try:
+            rospy.wait_for_service(f"/{self.robot_name}/move_base/clear_costmaps", timeout=5.0)
+            rospy.ServiceProxy(f"/{self.robot_name}/move_base/clear_costmaps", Empty)()
+            rospy.loginfo(f"Costmaps cleared ({why}).")
+        except (rospy.ServiceException, rospy.ROSException) as e:
+            rospy.logerr(f"Clearing the costmaps failed ({why}): {e}")
 
     # Add a callback for global plan
     def global_plan_callback(self, msg):
@@ -126,9 +157,18 @@ class GoForwardAvoid():
         # Check if target is DockStation and if we've visited Mostra1
         if self.target == "DockStation":
             if self.is_on_mostra1:
-                rospy.loginfo("Target is DockStation and robot has visited Mostra1. Setting initial pose from Mostra1...")
-                if not self.publish_initial_pose_from_location("Mostra1"):
-                    rospy.logwarn("Failed to set initial pose from Mostra1, continuing with navigation anyway")
+                mostra1 = self.location_xy("Mostra1")
+                distance = (math.hypot(self.current_pose[0] - mostra1[0], self.current_pose[1] - mostra1[1])
+                            if (self.current_pose and mostra1) else None)
+                if self.relocalize_max_dist < 0 or (distance is not None and distance <= self.relocalize_max_dist):
+                    rospy.loginfo("Target is DockStation and robot has visited Mostra1. Setting initial pose from Mostra1...")
+                    if not self.publish_initial_pose_from_location("Mostra1"):
+                        rospy.logwarn("Failed to set initial pose from Mostra1, continuing with navigation anyway")
+                else:
+                    # 2026-11-30: e.g. after a tour the robot stands far from Mostra1; forcing that pose de-localised it
+                    rospy.logwarn("Target is DockStation, robot visited Mostra1 but is not there now "
+                                  f"(distance {'unknown' if distance is None else '%.2f m' % distance} > "
+                                  f"{self.relocalize_max_dist} m): keeping the current localisation")
 
         # tell the action client that we want to spin a thread by default
         self.move_base = actionlib.SimpleActionClient("move_base", MoveBaseAction)
@@ -163,14 +203,9 @@ class GoForwardAvoid():
                 retry_count = 0
                 
                 while retry_count < max_retries and not rospy.is_shutdown():
-                    # Clear costmaps before sending the goal
-                    rospy.wait_for_service(f"/{self.robot_name}/move_base/clear_costmaps")
-                    try:
-                        clear_costmaps = rospy.ServiceProxy(f"/{self.robot_name}/move_base/clear_costmaps", Empty)
-                        clear_costmaps()
-                        rospy.loginfo("Costmaps cleared successfully.")
-                    except rospy.ServiceException as e:
-                        rospy.logerr(f"Service call failed: {e}")
+                    # 2026-11-30: clear only before a retry (the robot was stuck), not before every goal
+                    if retry_count > 0 or self.clear_costmaps_before_goal:
+                        self.clear_costmaps("before a retry" if retry_count > 0 else "before the goal")
 
                     # Start moving
                     self.move_base.send_goal(goal)
@@ -179,22 +214,25 @@ class GoForwardAvoid():
                     # Monitor progress
                     while not rospy.is_shutdown():
                         state = self.move_base.get_state()
-                        if state in [GoalStatus.SUCCEEDED, GoalStatus.ABORTED, GoalStatus.REJECTED]:
+                        if state in [GoalStatus.SUCCEEDED, GoalStatus.ABORTED, GoalStatus.REJECTED,
+                                     GoalStatus.PREEMPTED, GoalStatus.RECALLED, GoalStatus.LOST]:
                             break
                             
-                        # Clear costmaps every 5 seconds while moving
+                        # 2026-11-30: periodic clearing is off by default (it also erased the people seen by the laser)
                         current_time = rospy.Time.now()
-                        if (current_time - last_clear_time).to_sec() >= 5.0:
-                            try:
-                                clear_costmaps = rospy.ServiceProxy(f"/{self.robot_name}/move_base/clear_costmaps", Empty)
-                                clear_costmaps()
-                                rospy.loginfo("Costmaps cleared during navigation.")
-                                last_clear_time = current_time
-                            except rospy.ServiceException as e:
-                                rospy.logerr(f"Service call failed during navigation: {e}")
+                        if self.clear_costmaps_period > 0 and (current_time - last_clear_time).to_sec() >= self.clear_costmaps_period:
+                            self.clear_costmaps("periodic, during navigation")
+                            last_clear_time = current_time
                         
                         self.goal_reached_pub.publish(False)
                         self.rate.sleep()
+
+                    # 2026-11-30: another goal replaced ours (RViz 2D Nav Goal, the tour, a cancel). Before, this loop
+                    # never ended for PREEMPTED and nav2points stayed stuck on the old target. Stop, do not retry.
+                    if state in [GoalStatus.PREEMPTED, GoalStatus.RECALLED, GoalStatus.LOST]:
+                        rospy.logwarn(f"Goal to {self.target} was replaced or cancelled (state {state}): stopping, no retry")
+                        self.goal_reached_pub.publish(False)
+                        return
                     
                     # Handle the result
                     if state == GoalStatus.SUCCEEDED:
@@ -207,9 +245,10 @@ class GoForwardAvoid():
                             if self.target == "Mostra1":
                                 self.is_on_mostra1 = True
                                 rospy.loginfo("Recorded successful visit to Mostra1")
-                            elif self.target == "DockStation":
+                            else:
+                                # 2026-11-30: any other place reached means the robot is no longer at Mostra1
                                 self.is_on_mostra1 = False
-                                rospy.loginfo("Recorded successful visit to DockStation")
+                                rospy.loginfo(f"Recorded successful visit to {self.target}")
                                 
                             # Publish success
                             publish_rate = rospy.Rate(10)
